@@ -1,0 +1,125 @@
+flowchart TB
+    %% ============ CLIENTS ============
+    subgraph Clients["Clients"]
+        User["User App<br/>JWT bearer token"]
+        Merchant["Merchant Backend<br/>API key"]
+        LoadGen["Load Generator<br/>k6 / locust"]
+    end
+
+    %% ============ EDGE ============
+    subgraph Edge["nginx :443 / :80"]
+        TLS["TLS termination"]
+        RateLimit["Rate limiting<br/>limit_req_zone per IP + per key"]
+        Router["Path routing<br/>/api/v1/ledger/* -> :5001<br/>/api/v1/hooks/*  -> :5002"]
+        AccessLog["Access log<br/>upstream_response_time"]
+    end
+
+    %% ============ AUTH ============
+    subgraph Auth["Auth Module - inside Ledger, .NET"]
+        Login["POST /auth/login<br/>POST /auth/refresh"]
+        Signer["RS256 signer<br/>holds PRIVATE key"]
+        JWKS["GET /.well-known/jwks.json<br/>publishes PUBLIC key"]
+        ApiKeys["API key hashing<br/>argon2, prefix lookup"]
+    end
+
+    %% ============ LEDGER ============
+    subgraph Ledger["Ledger Service - .NET :5001"]
+        LMw["JWT middleware<br/>validate RS256 + exp + aud"]
+        LAPI["POST /transfers<br/>POST /transfers/:id/reverse<br/>GET  /accounts/:id/balance<br/>GET  /accounts/:id/entries"]
+        IdemFilter["Idempotency filter<br/>key -> stored response"]
+        TxnSvc["Transfer service<br/>SELECT FOR UPDATE<br/>write entries + outbox"]
+    end
+
+    subgraph LedgerDB["ledger_db - Postgres, single node"]
+        Accounts["accounts"]
+        Txns["transactions"]
+        Entries["entries - append-only<br/>CHECK: SUM per txn = 0"]
+        Snapshots["balance_snapshots<br/>periodic rollup"]
+        IdemKeys["idempotency_keys"]
+        Users["users, refresh_tokens"]
+        Outbox["outbox<br/>INTEGRATION CONTRACT<br/>written in same txn as entries"]
+    end
+
+    %% ============ WEBHOOKS ============
+    subgraph Hooks["Webhook Service - FastAPI :5002"]
+        HMw["JWT middleware<br/>validates via JWKS<br/>no private key here"]
+        HAPI["POST /endpoints<br/>GET  /deliveries?status=dead<br/>POST /deliveries/:id/replay"]
+        Poller["Outbox poller<br/>FOR UPDATE SKIP LOCKED<br/>LIMIT 100"]
+        Fanout["Fan-out<br/>1 event -> N deliveries"]
+        Workers["Delivery workers - asyncio<br/>claim next_attempt_at &lt;= now()"]
+        SignOut["HMAC-SHA256 signer<br/>X-Signature, X-Timestamp"]
+        Backoff["Backoff + jitter<br/>1,2,4,8,16,30s,5m,30m"]
+        Breaker["Circuit breaker<br/>closed / open / half-open"]
+        ShardRouter["Shard router<br/>hash(endpoint_id) % N"]
+    end
+
+    subgraph HooksDB["hooks_db - sharded by endpoint_id"]
+        direction LR
+        Endpoints["endpoints + secrets<br/>replicated to all shards"]
+        S0["shard 0<br/>deliveries<br/>delivery_attempts"]
+        S1["shard 1<br/>deliveries<br/>delivery_attempts"]
+    end
+
+    %% ============ TEST HARNESS ============
+    subgraph Harness["Receiver Harness :5003"]
+        Recv["POST /hooks<br/>verifies HMAC<br/>dedupes on event_id"]
+        Chaos["Chaos controls<br/>fail %, latency, hard outage"]
+    end
+
+    %% ============ OBSERVABILITY ============
+    subgraph Obs["Observability"]
+        Prom["Prometheus"]
+        Graf["Grafana<br/>delivery lag, p99, breaker state"]
+    end
+
+    %% ---- auth flow ----
+    User -->|"1. POST /auth/login"| TLS
+    Login --> Signer
+    Signer -->|"2. access JWT 15m + refresh 30d"| User
+    JWKS -.->|"public key, cached 1h"| HMw
+    Merchant -->|"API key header"| TLS
+    ApiKeys -.-> LMw
+
+    %% ---- request path ----
+    User -->|"3. Bearer JWT"| TLS
+    LoadGen --> TLS
+    TLS --> RateLimit --> Router
+    Router -->|"proxy_pass"| LMw
+    Router -->|"proxy_pass"| HMw
+    Router --> AccessLog
+
+    LMw --> IdemFilter --> LAPI --> TxnSvc
+    HMw --> HAPI
+
+    %% ---- ledger writes ----
+    TxnSvc -->|"ONE transaction"| Entries
+    TxnSvc --> Txns
+    TxnSvc -->|"FOR UPDATE"| Accounts
+    TxnSvc --> Outbox
+    IdemFilter --> IdemKeys
+    Login --> Users
+    LAPI -.->|"read path"| Snapshots
+
+    %% ---- outbox handoff ----
+    Poller -->|"poll unsent, mark dispatched"| Outbox
+    Poller --> Fanout
+    Fanout --> ShardRouter
+    ShardRouter --> S0
+    ShardRouter --> S1
+    Workers -->|"claim due deliveries"| ShardRouter
+    Workers --> SignOut
+    Workers --> Backoff
+    Breaker -.->|"skip open endpoints"| Workers
+    Workers -->|"read URL + secret"| Endpoints
+    HAPI --> ShardRouter
+
+    %% ---- delivery ----
+    SignOut -->|"POST + signature"| Recv
+    Recv -.->|"2xx / 4xx / 5xx / timeout"| Workers
+    Chaos -.-> Recv
+
+    %% ---- metrics ----
+    Ledger -.-> Prom
+    Hooks -.-> Prom
+    Edge -.-> Prom
+    Prom --> Graf
