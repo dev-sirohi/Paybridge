@@ -7,10 +7,12 @@ var builder = WebApplication.CreateBuilder(args);
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
-builder.Services.AddDbContext<AppDbContext>(options =>
+builder.Services.AddDbContext<LedgerDbContext>(options =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultDatabase"));
+    options.UseNpgsql(builder.Configuration.GetConnectionString("LedgerDb"));
 });
+
+builder.Services.AddHealthChecks().AddDbContextCheck<LedgerDbContext>();
 
 var app = builder.Build();
 
@@ -18,6 +20,12 @@ var app = builder.Build();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    app.UseHttpsRedirection(); // nginx handles TLS in prod
 }
 
-app.UseHttpsRedirection();
+app.MapHealthChecks("/health");
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();
+
+app.Run();
