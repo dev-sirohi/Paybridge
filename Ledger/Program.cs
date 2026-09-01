@@ -14,6 +14,11 @@ builder.Services.AddDbContext<LedgerDbContext>(options =>
 
 builder.Services.AddHealthChecks().AddDbContextCheck<LedgerDbContext>();
 
+builder.Services.AddAuthentication();
+builder.Services.AddAuthorization();
+
+builder.Services.AddControllers();
+
 var app = builder.Build();
 
 // Configure the HTTP request pipeline.
